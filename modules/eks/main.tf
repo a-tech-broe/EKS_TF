@@ -30,12 +30,25 @@ module "ebs_csi_pod_identity" {
 ################################################################################
 
 locals {
+  # Keys must be known at plan time, so they are derived from the ARN strings.
   admin_access_entries = {
-    for arn in var.cluster_admin_principal_arns : replace(arn, "/[^a-zA-Z0-9-]/", "-") => {
+    for arn in var.cluster_admin_principal_arns : "admin-${replace(arn, "/[^a-zA-Z0-9-]/", "-")}" => {
       principal_arn = arn
       policy_associations = {
         admin = {
           policy_arn   = "arn:aws:eks::aws:cluster-access-policy/AmazonEKSClusterAdminPolicy"
+          access_scope = { type = "cluster" }
+        }
+      }
+    }
+  }
+
+  viewer_access_entries = {
+    for arn in var.cluster_viewer_principal_arns : "viewer-${replace(arn, "/[^a-zA-Z0-9-]/", "-")}" => {
+      principal_arn = arn
+      policy_associations = {
+        view = {
+          policy_arn   = "arn:aws:eks::aws:cluster-access-policy/AmazonEKSAdminViewPolicy"
           access_scope = { type = "cluster" }
         }
       }
@@ -63,15 +76,17 @@ module "eks" {
   # Access entries only; the aws-auth ConfigMap is not used.
   authentication_mode                      = "API"
   enable_cluster_creator_admin_permissions = var.enable_cluster_creator_admin_permissions
-  access_entries                           = local.admin_access_entries
+  access_entries                           = merge(local.admin_access_entries, local.viewer_access_entries)
 
   # Envelope-encrypt Kubernetes secrets with a module-managed KMS key.
   encryption_config = {
     resources = ["secrets"]
   }
+  kms_key_administrators = var.kms_key_administrators
 
   enabled_log_types                      = ["api", "audit", "authenticator", "controllerManager", "scheduler"]
   cloudwatch_log_group_retention_in_days = var.log_retention_days
+  cloudwatch_log_group_kms_key_id        = var.log_kms_key_arn
 
   # Kept for compatibility with tools that still use IRSA; this stack uses Pod Identity.
   enable_irsa = true

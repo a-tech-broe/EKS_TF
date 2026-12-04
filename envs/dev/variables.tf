@@ -27,14 +27,3 @@ variable "vpc_cidr" {
   type        = string
   default     = "10.10.0.0/16"
 }
-
-variable "endpoint_public_access_cidrs" {
-  description = "CIDRs allowed to reach the public Kubernetes API endpoint (your IP/VPN/CI). Set in terraform.tfvars."
-  type        = list(string)
-}
-
-variable "cluster_admin_principal_arns" {
-  description = "IAM role/user ARNs that get cluster-admin through EKS access entries."
-  type        = list(string)
-  default     = []
-}

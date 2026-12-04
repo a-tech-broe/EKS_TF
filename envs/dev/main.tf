@@ -1,3 +1,15 @@
+data "aws_caller_identity" "current" {}
+
+# Kept in SSM rather than git (the repo is public) so local runs and CI read identical values.
+# See README > "One-time setup" for how to create them.
+data "aws_ssm_parameter" "api_allowed_cidrs" {
+  name = "/${var.project}/${var.environment}/api-allowed-cidrs"
+}
+
+data "aws_ssm_parameter" "cluster_admin_arns" {
+  name = "/${var.project}/${var.environment}/cluster-admin-arns"
+}
+
 locals {
   name = "${var.project}-${var.environment}"
 
@@ -6,6 +18,24 @@ locals {
     Environment = var.environment
     ManagedBy   = "terraform"
   }
+
+  # Roles created by ci/iam. Names are fixed, so ARNs are known without a remote-state lookup.
+  github_deploy_role_arn = "arn:aws:iam::${data.aws_caller_identity.current.account_id}:role/${local.name}-github-deploy"
+  github_plan_role_arn   = "arn:aws:iam::${data.aws_caller_identity.current.account_id}:role/${local.name}-github-plan"
+
+  # Marked sensitive so your IP is masked in plan output and public Actions logs.
+  api_allowed_cidrs = sensitive([for c in split(",", data.aws_ssm_parameter.api_allowed_cidrs.value) : trimspace(c)])
+
+  # IAM ARNs are used as map keys for access entries, which cannot be sensitive.
+  human_admin_arns = [for a in split(",", nonsensitive(data.aws_ssm_parameter.cluster_admin_arns.value)) : trimspace(a)]
+  cluster_admins   = concat(local.human_admin_arns, [local.github_deploy_role_arn])
+}
+
+module "kms_logs" {
+  source = "../../modules/kms-logs"
+
+  name = local.name
+  tags = local.tags
 }
 
 module "vpc" {
@@ -20,6 +50,7 @@ module "vpc" {
   single_nat_gateway = true
 
   flow_log_retention_days = 30
+  log_kms_key_arn         = module.kms_logs.key_arn
   tags                    = local.tags
 }
 
@@ -34,8 +65,13 @@ module "eks" {
   control_plane_subnet_ids = module.vpc.intra_subnet_ids
 
   endpoint_public_access       = true
-  endpoint_public_access_cidrs = var.endpoint_public_access_cidrs
-  cluster_admin_principal_arns = var.cluster_admin_principal_arns
+  endpoint_public_access_cidrs = local.api_allowed_cidrs
+
+  # Explicit lists: several identities (you, CI plan, CI deploy) run this stack.
+  cluster_admin_principal_arns  = local.cluster_admins
+  cluster_viewer_principal_arns = [local.github_plan_role_arn]
+  kms_key_administrators        = local.cluster_admins
+  log_kms_key_arn               = module.kms_logs.key_arn
 
   # dev can be torn down freely. Set true in prod.
   deletion_protection = false

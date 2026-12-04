@@ -1,0 +1,30 @@
+# Checkov configuration, used by both the static scan (first-party .tf) and the plan scan
+# (terraform show -json). Every skip needs a reason; review this list when anything changes.
+compact: true
+quiet: true
+skip-check:
+  # Modules come from the Terraform Registry, pinned by version constraint and locked
+  # by .terraform.lock.hcl provider hashes. Registry modules cannot be referenced by commit hash.
+  - CKV_TF_1
+
+  # Public API endpoint is intentional for kubectl from admin workstations. It is limited to
+  # the CIDRs in SSM /eks-tf/<env>/api-allowed-cidrs and requires IAM auth; CI uses the private endpoint.
+  - CKV_AWS_39
+
+  # Checkov's list of supported EKS versions lags AWS releases (it flags 1.37, the current
+  # EKS default). Version support is checked by the post-deploy Prowler scan instead.
+  - CKV_AWS_339
+
+  # dev keeps logs for 30 days to control cost. Production environments should use >= 365.
+  - CKV_AWS_338
+
+  # The VPC CNI policy needs "*" for ec2:Describe*/ENI actions; it mirrors the
+  # AWS-managed AmazonEKS_CNI_Policy and is scoped to the aws-node service account via Pod Identity.
+  - CKV_AWS_290
+  - CKV_AWS_355
+
+  # False positives in plan scans: the links (SG to cluster/launch template, flow log to VPC,
+  # EIP to NAT gateway) use IDs that are unknown until apply, so Checkov cannot see them.
+  - CKV2_AWS_5
+  - CKV2_AWS_11
+  - CKV2_AWS_19

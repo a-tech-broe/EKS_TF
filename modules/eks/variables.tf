@@ -45,10 +45,35 @@ variable "cluster_admin_principal_arns" {
   default     = []
 }
 
+variable "cluster_viewer_principal_arns" {
+  description = "IAM role/user ARNs granted cluster-wide read access (AmazonEKSAdminViewPolicy) through EKS access entries."
+  type        = list(string)
+  default     = []
+}
+
 variable "enable_cluster_creator_admin_permissions" {
-  description = "Give the identity running Terraform cluster-admin. Keep true unless that identity is listed in cluster_admin_principal_arns."
+  description = <<-EOT
+    Give the identity running Terraform cluster-admin. Leave false when more than one identity
+    runs Terraform (for example you locally and CI): the entry would follow whoever ran last.
+    List every admin in cluster_admin_principal_arns instead.
+  EOT
   type        = bool
-  default     = true
+  default     = false
+}
+
+variable "kms_key_administrators" {
+  description = "IAM ARNs that administer the secrets-encryption KMS key. Set explicitly; the module default is whoever runs Terraform, which flips between identities."
+  type        = list(string)
+
+  validation {
+    condition     = length(var.kms_key_administrators) > 0
+    error_message = "Provide at least one KMS key administrator."
+  }
+}
+
+variable "log_kms_key_arn" {
+  description = "KMS key ARN used to encrypt the control-plane CloudWatch log group."
+  type        = string
 }
 
 variable "deletion_protection" {

@@ -1,0 +1,11 @@
+# Trivy accepted risks. Every entry needs a statement explaining why.
+misconfigurations:
+  - id: AWS-0040
+    statement: >-
+      EKS public endpoint is intentional for admin kubectl access. It is restricted to the CIDRs in
+      SSM /eks-tf/<env>/api-allowed-cidrs and requires IAM auth; CI reaches the private endpoint.
+
+  - id: AWS-0104
+    statement: >-
+      Worker nodes and CI runners need outbound HTTPS to pull images and reach AWS, GitHub and
+      registry APIs. Egress goes through NAT; ingress stays restricted.

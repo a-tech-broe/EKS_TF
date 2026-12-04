@@ -42,6 +42,11 @@ variable "flow_log_retention_days" {
   default     = 90
 }
 
+variable "log_kms_key_arn" {
+  description = "KMS key ARN used to encrypt the flow-log CloudWatch log group."
+  type        = string
+}
+
 variable "tags" {
   description = "Tags applied to every resource."
   type        = map(string)
