@@ -22,6 +22,17 @@ variable "github_repository" {
   default     = "a-tech-broe/EKS_TF"
 }
 
+variable "github_oidc_subject_prefix" {
+  description = <<-EOT
+    Prefix of the OIDC "sub" claim GitHub issues for this repository. This repo uses GitHub's
+    immutable subject format (owner and repo IDs included), so a renamed or re-created repo with
+    the same name cannot assume these roles. Check it with:
+      gh api repos/<owner>/<repo>/actions/oidc/customization/sub --jq .sub_claim_prefix
+  EOT
+  type        = string
+  default     = "repo:a-tech-broe@279850212/EKS_TF@1483927691"
+}
+
 variable "deploy_branch" {
   description = "Branch whose pushes trigger deploys."
   type        = string

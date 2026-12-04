@@ -19,7 +19,7 @@ locals {
   name       = "${var.project}-${var.environment}"
   account_id = data.aws_caller_identity.current.account_id
   partition  = data.aws_partition.current.partition
-  repo_sub   = "repo:${var.github_repository}"
+  repo_sub   = var.github_oidc_subject_prefix
 
   state_bucket_arn = "arn:${local.partition}:s3:::${var.state_bucket}"
   lock_table_arn   = "arn:${local.partition}:dynamodb:${var.region}:${local.account_id}:table/${var.lock_table}"
