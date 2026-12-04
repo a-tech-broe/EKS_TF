@@ -139,6 +139,9 @@ runs:
         echo "**\`${LAYER}\`** (${MODE}): ${summary}" >> "$GITHUB_STEP_SUMMARY"
 
     # Scans what will actually be created, including resources inside community modules.
+    # CKV_AWS_158 (log group KMS) is skipped here only: on a fresh build the KMS key is created in
+    # the same apply, so its ARN is unknown at plan time and the check misfires. The static scan
+    # still enforces it on our code, and ci/scripts/posture-test.sh asserts it on the live log groups.
     - name: Checkov (plan)
       if: steps.upstream.outputs.skipped != 'true' && inputs.mode != 'destroy' && steps.plan.outputs.has_changes == 'true'
       shell: bash
@@ -149,8 +152,15 @@ runs:
         terraform show -json tfplan > tfplan.json
         python3 -m venv "$RUNNER_TEMP/checkov"
         "$RUNNER_TEMP/checkov/bin/pip" install --quiet "checkov==${CHECKOV_VERSION}"
+        # .checkov.yaml plus CKV_AWS_158 (a CLI --skip-check would replace the file's list).
+        "$RUNNER_TEMP/checkov/bin/python" - "$GITHUB_WORKSPACE/.checkov.yaml" "$RUNNER_TEMP/checkov-plan.yaml" <<'PY'
+        import sys, yaml
+        cfg = yaml.safe_load(open(sys.argv[1]))
+        cfg["skip-check"] = list(cfg.get("skip-check", [])) + ["CKV_AWS_158"]
+        yaml.safe_dump(cfg, open(sys.argv[2], "w"))
+        PY
         "$RUNNER_TEMP/checkov/bin/checkov" -f tfplan.json --framework terraform_plan \
-          --config-file "$GITHUB_WORKSPACE/.checkov.yaml" \
+          --config-file "$RUNNER_TEMP/checkov-plan.yaml" \
           --repo-root-for-plan-enrichment "$GITHUB_WORKSPACE"
         rm -f tfplan.json # contains unmasked sensitive values
 

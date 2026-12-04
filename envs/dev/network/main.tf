@@ -11,10 +11,10 @@ module "kms_logs" {
 module "vpc" {
   source = "../../../modules/vpc"
 
-  name         = local.name
-  cluster_name = local.name
-  cidr         = var.vpc_cidr
-  az_count     = 3
+  name               = local.name
+  cluster_name       = local.name
+  cidr               = var.vpc_cidr
+  availability_zones = ["us-east-1a", "us-east-1b", "us-east-1c"]
 
   # dev: one shared NAT gateway to save cost. Set false in prod for AZ resilience.
   single_nat_gateway = true

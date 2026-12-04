@@ -43,6 +43,14 @@ else
   pass "no access entry for the account root"
 fi
 
+echo "== Log encryption"
+for lg in "/aws/eks/${CLUSTER_NAME}/cluster" "/aws/codebuild/${CLUSTER_NAME}-runner" $(aws logs describe-log-groups --region "$AWS_REGION" \
+    --log-group-name-prefix /aws/vpc-flow-log/ --query 'logGroups[].logGroupName' --output text); do
+  key=$(aws logs describe-log-groups --region "$AWS_REGION" --log-group-name-prefix "$lg" \
+    --query "logGroups[?logGroupName=='${lg}'].kmsKeyId | [0]" --output text)
+  if [ -n "$key" ] && [ "$key" != "None" ]; then pass "log group ${lg} encrypted with KMS"; else bad "log group ${lg} not KMS-encrypted (or missing)"; fi
+done
+
 echo "== Worker nodes"
 instances=$(aws ec2 describe-instances --region "$AWS_REGION" \
   --filters "Name=tag:eks:cluster-name,Values=${CLUSTER_NAME}" "Name=instance-state-name,Values=running" \

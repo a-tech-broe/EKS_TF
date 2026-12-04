@@ -1,14 +1,22 @@
-data "aws_availability_zones" "available" {
+# Pinned to the listed zones (closed set) and must all be available; fails the plan otherwise.
+data "aws_availability_zones" "selected" {
   state = "available"
 
   filter {
-    name   = "opt-in-status"
-    values = ["opt-in-not-required"]
+    name   = "zone-name"
+    values = var.availability_zones
+  }
+
+  lifecycle {
+    postcondition {
+      condition     = length(self.names) == length(var.availability_zones)
+      error_message = "Not every listed availability zone is available in this region/account."
+    }
   }
 }
 
 locals {
-  azs = slice(data.aws_availability_zones.available.names, 0, var.az_count)
+  azs = sort(data.aws_availability_zones.selected.names)
 
   # Carve the VPC CIDR (e.g. /16) into:
   #   private /20 per AZ  -> nodes and pods (large, VPC CNI assigns pod IPs from here)

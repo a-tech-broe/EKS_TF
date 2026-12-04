@@ -19,14 +19,16 @@ variable "cidr" {
   }
 }
 
-variable "az_count" {
-  description = "Number of availability zones to spread subnets across."
-  type        = number
-  default     = 3
+variable "availability_zones" {
+  description = <<-EOT
+    Availability zone names to use, e.g. ["us-east-1a", "us-east-1b", "us-east-1c"]. Listed
+    explicitly so subnets never shift when AWS adds a zone to the region.
+  EOT
+  type        = list(string)
 
   validation {
-    condition     = var.az_count >= 2 && var.az_count <= 4
-    error_message = "az_count must be between 2 and 4 (EKS requires at least 2)."
+    condition     = length(var.availability_zones) >= 2 && length(var.availability_zones) <= 4
+    error_message = "Use 2 to 4 availability zones (EKS requires at least 2)."
   }
 }
 
