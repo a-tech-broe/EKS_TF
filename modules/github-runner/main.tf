@@ -1,73 +1,19 @@
-# AWS CodeBuild-hosted GitHub Actions runners inside the environment's VPC.
-# Jobs whose runs-on label is "codebuild-<project name>-<run id>-<run attempt>" run here and reach
-# the EKS API through its private endpoint, so the public endpoint stays restricted to your IPs.
+# AWS CodeBuild-hosted GitHub Actions runner inside a VPC.
+# Workflow jobs whose runs-on label is "codebuild-<name>-<run id>-<run attempt>" run here, so
+# they can reach private endpoints such as the EKS API.
 #
 # The runner's own IAM role can only write its logs and attach to the VPC. Jobs get AWS access
-# by assuming the ci/iam roles through GitHub OIDC, which enforce branch/environment rules.
+# by assuming roles through GitHub OIDC, whose trust policies enforce branch/environment rules.
 
 data "aws_caller_identity" "current" {}
 data "aws_partition" "current" {}
-
-data "terraform_remote_state" "env" {
-  backend = "s3"
-
-  config = {
-    bucket = var.state_bucket
-    key    = "eks/${var.environment}/terraform.tfstate"
-    region = var.region
-  }
-}
+data "aws_region" "current" {}
 
 locals {
-  name         = "${var.project}-${var.environment}-runner"
-  account_id   = data.aws_caller_identity.current.account_id
-  partition    = data.aws_partition.current.partition
-  vpc_id       = data.terraform_remote_state.env.outputs.vpc_id
-  subnet_ids   = data.terraform_remote_state.env.outputs.private_subnet_ids
-  cluster_sg   = data.terraform_remote_state.env.outputs.cluster_security_group_id
-  log_kms_key  = data.terraform_remote_state.env.outputs.log_kms_key_arn
-  create_build = var.github_connection_authorized
-}
-
-################################################################################
-# GitHub connection (complete the handshake once in the console)
-################################################################################
-
-resource "aws_codeconnections_connection" "github" {
-  name          = "${var.project}-${var.environment}-github"
-  provider_type = "GitHub"
-}
-
-################################################################################
-# Networking
-################################################################################
-
-resource "aws_security_group" "runner" {
-  name        = local.name
-  description = "CodeBuild GitHub Actions runners for ${var.project}-${var.environment}"
-  vpc_id      = local.vpc_id
-
-  tags = { Name = local.name }
-}
-
-# HTTPS only: GitHub, Terraform/Helm registries, AWS APIs and the EKS endpoint.
-# DNS goes to the VPC resolver, which security groups do not filter.
-resource "aws_vpc_security_group_egress_rule" "runner_https" {
-  security_group_id = aws_security_group.runner.id
-  description       = "HTTPS egress"
-  ip_protocol       = "tcp"
-  from_port         = 443
-  to_port           = 443
-  cidr_ipv4         = "0.0.0.0/0"
-}
-
-resource "aws_vpc_security_group_ingress_rule" "cluster_api_from_runner" {
-  security_group_id            = local.cluster_sg
-  description                  = "EKS private API endpoint from CI runners"
-  ip_protocol                  = "tcp"
-  from_port                    = 443
-  to_port                      = 443
-  referenced_security_group_id = aws_security_group.runner.id
+  name       = var.name
+  account_id = data.aws_caller_identity.current.account_id
+  partition  = data.aws_partition.current.partition
+  region     = data.aws_region.current.region
 }
 
 ################################################################################
@@ -122,7 +68,7 @@ data "aws_iam_policy_document" "runner" {
   statement {
     sid       = "VpcAttach"
     actions   = ["ec2:CreateNetworkInterfacePermission"]
-    resources = ["arn:${local.partition}:ec2:${var.region}:${local.account_id}:network-interface/*"]
+    resources = ["arn:${local.partition}:ec2:${local.region}:${local.account_id}:network-interface/*"]
 
     condition {
       test     = "StringEquals"
@@ -133,7 +79,7 @@ data "aws_iam_policy_document" "runner" {
     condition {
       test     = "ArnEquals"
       variable = "ec2:Subnet"
-      values   = [for s in local.subnet_ids : "arn:${local.partition}:ec2:${var.region}:${local.account_id}:subnet/${s}"]
+      values   = [for s in var.subnet_ids : "arn:${local.partition}:ec2:${local.region}:${local.account_id}:subnet/${s}"]
     }
   }
 
@@ -148,8 +94,8 @@ data "aws_iam_policy_document" "runner" {
       "codestar-connections:UseConnection",
     ]
     resources = [
-      aws_codeconnections_connection.github.arn,
-      replace(aws_codeconnections_connection.github.arn, ":codeconnections:", ":codestar-connections:"),
+      var.github_connection_arn,
+      replace(var.github_connection_arn, ":codeconnections:", ":codestar-connections:"),
     ]
   }
 }
@@ -163,7 +109,7 @@ resource "aws_iam_role_policy" "runner" {
 resource "aws_cloudwatch_log_group" "runner" {
   name              = "/aws/codebuild/${local.name}"
   retention_in_days = 30
-  kms_key_id        = local.log_kms_key
+  kms_key_id        = var.log_kms_key_arn
 }
 
 ################################################################################
@@ -171,10 +117,8 @@ resource "aws_cloudwatch_log_group" "runner" {
 ################################################################################
 
 resource "aws_codebuild_project" "runner" {
-  count = local.create_build ? 1 : 0
-
   name                   = local.name
-  description            = "GitHub Actions runner in the ${var.project}-${var.environment} VPC"
+  description            = "GitHub Actions runner in the ${var.name} VPC"
   service_role           = aws_iam_role.runner.arn
   build_timeout          = 120
   concurrent_build_limit = var.concurrent_build_limit
@@ -197,14 +141,14 @@ resource "aws_codebuild_project" "runner" {
 
     auth {
       type     = "CODECONNECTIONS"
-      resource = aws_codeconnections_connection.github.arn
+      resource = var.github_connection_arn
     }
   }
 
   vpc_config {
-    vpc_id             = local.vpc_id
-    subnets            = local.subnet_ids
-    security_group_ids = [aws_security_group.runner.id]
+    vpc_id             = var.vpc_id
+    subnets            = var.subnet_ids
+    security_group_ids = [var.security_group_id]
   }
 
   logs_config {
@@ -217,9 +161,7 @@ resource "aws_codebuild_project" "runner" {
 }
 
 resource "aws_codebuild_webhook" "runner" {
-  count = local.create_build ? 1 : 0
-
-  project_name = aws_codebuild_project.runner[0].name
+  project_name = aws_codebuild_project.runner.name
   build_type   = "BUILD"
 
   filter_group {

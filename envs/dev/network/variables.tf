@@ -4,23 +4,18 @@ variable "region" {
   default     = "us-east-1"
 }
 
-variable "environment" {
-  description = "Environment name, used in resource names and tags."
-  type        = string
-  default     = "dev"
-}
-
 variable "project" {
   description = "Project name, used in resource names and tags."
   type        = string
   default     = "eks-tf"
 }
 
-variable "kubernetes_version" {
-  description = "EKS Kubernetes version."
+variable "environment" {
+  description = "Environment name, used in resource names and tags."
   type        = string
-  default     = "1.37"
+  default     = "dev"
 }
+
 
 variable "vpc_cidr" {
   description = "VPC IPv4 CIDR."

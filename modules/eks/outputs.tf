@@ -29,7 +29,7 @@ output "oidc_provider_arn" {
 }
 
 output "cluster_security_group_id" {
-  description = "Security group on the control-plane ENIs; allow 443 from here to reach the private API endpoint."
+  description = "Security group on the control-plane ENIs."
   value       = module.eks.cluster_security_group_id
 }
 

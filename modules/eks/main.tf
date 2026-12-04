@@ -71,6 +71,17 @@ module "eks" {
   endpoint_public_access       = var.endpoint_public_access
   endpoint_public_access_cidrs = var.endpoint_public_access_cidrs
 
+  security_group_additional_rules = {
+    for name, sg in var.api_access_security_group_ids : "ingress_api_from_${name}" => {
+      description              = "Kubernetes API from ${name}"
+      protocol                 = "tcp"
+      from_port                = 443
+      to_port                  = 443
+      type                     = "ingress"
+      source_security_group_id = sg
+    }
+  }
+
   deletion_protection = var.deletion_protection
 
   # Access entries only; the aws-auth ConfigMap is not used.

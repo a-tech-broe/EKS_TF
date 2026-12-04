@@ -7,20 +7,18 @@ Built on the community [terraform-aws-modules](https://github.com/terraform-aws-
 ## Layout
 
 ```
-modules/
-  vpc/                     3-AZ VPC: public, private (nodes/pods) and intra (control plane) subnets,
-                           NAT, KMS-encrypted flow logs, subnet tags for load balancer discovery
-  eks/                     EKS cluster, managed node groups, AWS-managed add-ons, access entries
-  platform-addons/         AWS Load Balancer Controller, Cluster Autoscaler, default gp3 StorageClass
-  kms-logs/                Customer-managed KMS key for CloudWatch log groups
-envs/
-  dev/                     Root module for the dev environment (us-east-1)
-ci/
-  iam/                     GitHub OIDC roles for this repo: read-only "plan" and environment-gated "deploy"
-  runner/                  AWS CodeBuild-hosted GitHub Actions runners inside the dev VPC
-  scripts/                 Post-deploy smoke tests and security posture assertions
-.github/workflows/
-  terraform-dev.yml        The pipeline
+bootstrap/                 Applied once by hand; never destroyed by the pipeline:
+                           GitHub OIDC roles, GitHub connection for the CI runner, SSM settings
+envs/dev/                  Four layers, each with its own state (eks/dev/<layer>.tfstate):
+  network/                 VPC, CloudWatch Logs KMS key, CI runner security group
+  cluster/                 EKS, managed node groups, AWS-managed add-ons, access entries
+  runner/                  CodeBuild-hosted GitHub Actions runner inside the VPC
+  platform/                AWS Load Balancer Controller, Cluster Autoscaler, gp3 StorageClass
+modules/                   vpc, eks, platform-addons, kms-logs, github-runner
+ci/scripts/                Smoke tests, security posture checks, teardown helpers, PR plan comment
+.github/
+  workflows/dev.yml        The pipeline
+  actions/terraform/       Plan -> Checkov plan scan -> apply/destroy for one layer
 ```
 
 ## What you get
@@ -41,23 +39,33 @@ ci/
 
 ## Pipeline
 
-```
-PR -> dev            validate + tflint ─┐
-                     IaC + secret scan ─┴─> plan + plan scan ─> plan posted as a PR comment
+One workflow, [`.github/workflows/dev.yml`](.github/workflows/dev.yml), takes the environment from nothing to fully running, and back to nothing.
 
-push to dev          validate + tflint ─┐
-                     IaC + secret scan ─┴─> plan + plan scan ─> apply ─> smoke + security tests
-                                                                (approval in
-                                                                "dev" environment)
+```
+deploy   (push to dev, or Run workflow: deploy)
+  validate + lint ─┐
+  IaC/secret scan ─┴─> approve ─> network ─┬─> cluster ─┬─> platform ─> smoke + security tests
+                     (dev-approval)        └─> runner  ─┘  (in-VPC runner)
+
+destroy  (Run workflow: destroy, confirm "destroy-dev")
+  approve ─> platform (removes K8s load balancers first) ─┬─> cluster ─┬─> network
+                                                          └─> runner  ─┘
+
+pull request -> dev
+  validate + lint, IaC/secret scan, then a plan of every layer posted as PR comments
 ```
 
-| Job | Runs on | AWS identity | Fails the build when |
+**Why one trigger can rebuild everything:** `network`, `cluster` and `runner` only call AWS APIs, so they run on GitHub-hosted runners. Only `platform` needs the Kubernetes API, and by the time it runs, the in-VPC runner it uses has already been created earlier in the same run. Everything a rebuild depends on lives in `bootstrap/` and is never destroyed: the OIDC roles, the one-time-authorized GitHub connection, and the SSM settings. It costs nothing to keep.
+
+**Each layer runs:** `plan` → Checkov scan of the plan, which covers resources inside community modules too → `apply`, but only if the plan has changes. Re-running a deploy on a healthy environment changes nothing.
+
+| Job | Runs on | AWS identity | Fails the run when |
 |---|---|---|---|
-| Format, validate, lint | GitHub-hosted | none | `terraform fmt`, `validate` (all stacks) or `tflint` fails |
-| IaC and secret scan | GitHub-hosted | none | Checkov or Trivy finds a HIGH/CRITICAL misconfiguration, or TruffleHog finds a secret. Findings also appear in the repo's **Security** tab |
-| Plan | CodeBuild runner in the VPC | `eks-tf-dev-github-plan` (read-only) | the plan errors, or Checkov flags the planned resources, including those inside community modules |
-| Apply | CodeBuild runner in the VPC | `eks-tf-dev-github-deploy` | apply fails. Waits for a reviewer in the `dev` environment and applies exactly the saved plan (Terraform rejects it if state changed since) |
-| Post-deploy tests | CodeBuild runner in the VPC | plan role (cluster view) | a smoke test or security posture assertion fails (see below). Trivy cluster and Prowler EKS scans are report-only |
+| Format, validate, lint | GitHub-hosted | none | `fmt`, `validate`, `tflint` or `shellcheck` fails |
+| IaC and secret scan | GitHub-hosted | none | Checkov or Trivy finds a HIGH/CRITICAL misconfiguration, or TruffleHog finds a secret. Findings also appear in the **Security** tab |
+| Approve | GitHub-hosted | none | not approved. This is the single human gate (`dev-approval` environment) |
+| Deploy / destroy layers | GitHub-hosted, or in-VPC for `platform` | `eks-tf-dev-github-deploy` | plan, plan scan or apply fails |
+| Post-deploy tests | in-VPC CodeBuild runner | `eks-tf-dev-github-plan` (cluster view) | a smoke test or posture assertion fails. Trivy cluster and Prowler EKS scans are report-only |
 
 **Post-deploy tests**
 
@@ -68,93 +76,53 @@ push to dev          validate + tflint ─┐
   - on nodes: IMDSv2 required with hop limit 1, no public IPs, encrypted volumes
   - in Kubernetes: no `cluster-admin` binding for all users, no `system:anonymous` bindings
 
-Full scanner reports are written to `s3://skybroe-tfstate-694992586025/eks/reports/dev/<run>/`, not to the Actions logs. **Actions logs and artifacts on a public repo are public**, so the logs show only counts. Saved plans live in the same bucket for the same reason.
+Full scanner reports go to `s3://skybroe-tfstate-694992586025/eks/reports/dev/<run>/`, and the logs show only counts. **Actions logs on a public repo are public.**
 
 **Accepted findings** are listed, each with a reason, in [`.checkov.yaml`](.checkov.yaml), [`.trivyignore.yaml`](.trivyignore.yaml), and as `#checkov:skip` comments next to the code.
+
+**Teardown safety.** The destroy path handles two problems that would otherwise break a later rebuild:
+- It deletes Kubernetes-created load balancers before removing the controller. Left behind, they would block deleting the VPC.
+- It removes the EKS log group that EKS sometimes recreates during cluster deletion. Deploys also adopt that log group if one is found, so a rebuild never fails on it.
 
 ### Security model
 
 - No long-lived AWS keys. Jobs assume roles through GitHub OIDC; the trust policies allow only this repo:
-  - the **plan** role can be assumed from pull requests and from pushes to `dev`
-  - the **deploy** role can be assumed only from jobs in the `dev` GitHub environment, which needs a reviewer's approval
-- Both roles carry guardrails. They are denied access to S3 objects outside `eks/` in the state bucket, to DynamoDB tables other than the lock table, to SSM parameters outside `/eks-tf/*`, and to Secrets Manager values, and they cannot modify the pipeline's own IAM roles. Other projects share this account, and the guardrails keep the pipeline out of their data.
-- The CodeBuild runner's own role can only write logs and attach to the VPC; all AWS access comes from OIDC.
-- Fork PRs get no OIDC token and skip the in-VPC jobs. **Turn on fork-PR approval** (step 6 below): on a public repo, a fork PR can otherwise edit the workflow to target the in-VPC runner.
+  - the **plan** role can be assumed from pull requests and from runs on the `dev` branch
+  - the **deploy** role can be assumed only from jobs in the `dev` GitHub environment, which is restricted to the `dev` branch and runs only after the `dev-approval` job is approved
+- Both roles carry guardrails. They are denied access to S3 objects outside `eks/` in the state bucket, to DynamoDB tables other than the lock table, to SSM parameters outside `/eks-tf/*`, and to Secrets Manager values, and they cannot modify the pipeline's own IAM roles.
+- `bootstrap/` is applied by hand, so the pipeline can't widen its own permissions.
+- The CodeBuild runner's own role can only write logs and attach to the VPC.
+- Fork PRs get no OIDC token and skip in-VPC jobs. Fork PR workflows need approval from a maintainer.
 - Every third-party action is pinned to a commit SHA.
 
-## One-time setup
+## One-time setup (already done for dev)
 
-Run these steps in order, with AWS credentials allowed to create VPC, EKS, IAM and KMS resources. Steps 1–5 run from your machine; after that, the pipeline deploys.
-
-**1. Store the API allowlist and cluster admins in SSM.** The repo is public, so these are kept out of git. Local runs and CI read the same values.
-
-```sh
-aws ssm put-parameter --region us-east-1 --type StringList \
-  --name /eks-tf/dev/api-allowed-cidrs --value "$(curl -s https://checkip.amazonaws.com)/32"
-
-# Comma-separated IAM ARNs that should be cluster admins (you, an SSO admin role, ...)
-aws ssm put-parameter --region us-east-1 --type StringList \
-  --name /eks-tf/dev/cluster-admin-arns --value "$(aws sts get-caller-identity --query Arn --output text)"
-```
-
-**2. Create the CI roles.** The cluster references these roles, so they must exist before it does.
-
-```sh
-cd ci/iam && terraform init && terraform apply
-```
-
-**3. Create the cluster** (about 15–20 minutes):
-
-```sh
-cd envs/dev && terraform init && terraform apply
-$(terraform output -raw configure_kubectl) && kubectl get nodes
-```
-
-**4. Create the in-VPC runner.**
-
-```sh
-cd ci/runner && terraform init && terraform apply
-```
-
-Then authorize the connection that this creates. In the AWS console, open **Developer Tools → Settings → Connections**, select `eks-tf-dev-github`, click **Update pending connection**, and install the AWS Connector GitHub app on the `a-tech-broe/EKS_TF` repo. Then:
-
-```sh
-terraform apply -var github_connection_authorized=true   # creates the CodeBuild project + webhook
-```
-
-**5. Create the `dev` environment in GitHub.** Go to **Settings → Environments → New environment** and name it `dev`. Add yourself under **Required reviewers**. Under **Deployment branches**, choose **Selected branches** and add `dev`.
-
-**6. Require approval for fork PR workflows.** Go to **Settings → Actions → General → Approval for running fork pull request workflows from contributors**, and choose **Require approval for all external contributors**.
-
-**7. (Recommended) Protect the `dev` branch:** require pull requests, and require the `Format, validate, lint`, `IaC and secret scan` and `Plan (dev)` checks to pass.
-
-After this, open PRs into `dev`; merging deploys after approval.
+1. `bootstrap/`: run `terraform apply` with `api_allowed_cidrs` and `cluster_admin_arns` set in `bootstrap/terraform.tfvars` (git-ignored).
+2. Authorize the GitHub connection. In the AWS console, open **Developer Tools → Settings → Connections**, select `eks-tf-dev-github`, click **Update pending connection**, and install the AWS Connector app on this repo.
+3. In GitHub:
+   - Create the `dev-approval` environment with required reviewers and deployment branch `dev`.
+   - Create the `dev` environment with deployment branch `dev` and no reviewers.
+   - Set fork PR workflows to require approval.
+4. Push to `dev` (or **Actions → dev → Run workflow → deploy**) and approve.
 
 ## Day-to-day
 
-- **Change infrastructure:** open a PR into `dev`, review the plan comment, merge, then approve the deployment.
-- **Re-run post-deploy tests:** go to **Actions → terraform-dev → Run workflow** on `dev`.
-- **Change your IP / admins:** update the SSM parameter, then run the workflow (or apply locally).
-- **`ci/iam` and `ci/runner`** are applied from your machine, not by the pipeline, so CI can't change its own permissions. PRs still validate and scan them.
+- **Change infrastructure:** open a PR into `dev`, read the per-layer plan comments, merge, then approve.
+- **Tear down:** **Actions → dev → Run workflow → destroy**, type `destroy-dev`, approve.
+- **Bring it all back:** **Actions → dev → Run workflow → deploy**, approve. It takes about 30–40 minutes.
+- **Re-run the post-deploy tests:** **Run workflow → verify**. The environment must be deployed.
+- **Change your IP / admins:** `aws ssm put-parameter --overwrite --name /eks-tf/dev/api-allowed-cidrs --type StringList --value "<cidr>,<cidr>"` (or `cluster-admin-arns`), then run deploy.
+- **kubectl from your machine:** `aws eks update-kubeconfig --region us-east-1 --name eks-tf-dev`
 
 ## Adding an environment
 
-Copy `envs/dev` to `envs/<env>`, change the backend `key`, create the `/eks-tf/<env>/*` SSM parameters, and apply `ci/iam` and `ci/runner` with `-var environment=<env>` (use separate state keys). Copy the workflow and change the names. For production:
+Copy `envs/dev` to `envs/<env>`, change each layer's backend `key` and the `environment` default. Apply `bootstrap/` for the new environment, using its own state key and `-var environment=<env>`. Then copy the workflow, changing its names and its role and runner ARNs. For production:
 
 - `single_nat_gateway = false` (one NAT gateway per AZ)
 - `deletion_protection = true`
 - `capacity_type = "ON_DEMAND"` for `general`, or add an on-demand group beside the Spot one
 - Log retention of 365 days, and remove the `CKV_AWS_338` skip
 - Consider `endpoint_public_access = false`, since CI already uses the private endpoint
-
-## Tearing down dev
-
-```sh
-# Delete LoadBalancer Services and Ingresses first, so the controller removes the ALBs/NLBs it created.
-cd ci/runner && terraform destroy
-cd ../../envs/dev && terraform destroy
-cd ../../ci/iam && terraform destroy
-```
 
 ## Upgrading Kubernetes
 

@@ -39,6 +39,12 @@ variable "endpoint_public_access_cidrs" {
   }
 }
 
+variable "api_access_security_group_ids" {
+  description = "Security groups allowed to reach the private API endpoint on 443, keyed by a static name (e.g. { ci_runner = sg-... })."
+  type        = map(string)
+  default     = {}
+}
+
 variable "cluster_admin_principal_arns" {
   description = "IAM role/user ARNs granted cluster-admin through EKS access entries."
   type        = list(string)

@@ -45,3 +45,23 @@ variable "lock_table" {
   type        = string
   default     = "skybroe-tf-locks"
 }
+
+variable "api_allowed_cidrs" {
+  description = "Initial CIDRs allowed to reach the public EKS API endpoint. Stored in SSM; later edits are made in SSM directly."
+  type        = list(string)
+
+  validation {
+    condition     = length(var.api_allowed_cidrs) > 0 && alltrue([for c in var.api_allowed_cidrs : can(cidrnetmask(c)) && c != "0.0.0.0/0"])
+    error_message = "Provide at least one valid IPv4 CIDR, and not 0.0.0.0/0."
+  }
+}
+
+variable "cluster_admin_arns" {
+  description = "Initial IAM ARNs that get cluster-admin. Stored in SSM; later edits are made in SSM directly."
+  type        = list(string)
+
+  validation {
+    condition     = length(var.cluster_admin_arns) > 0
+    error_message = "Provide at least one cluster admin, or nobody but CI can reach the cluster."
+  }
+}

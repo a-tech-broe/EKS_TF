@@ -1,0 +1,161 @@
+name: Terraform layer
+description: >-
+  Plan, scan, and optionally apply or destroy one Terraform layer. Skips cleanly when an upstream
+  layer is not deployed (plan) or when there is nothing to destroy (destroy).
+
+inputs:
+  working-directory:
+    description: Layer directory, e.g. envs/dev/network
+    required: true
+  mode:
+    description: plan | apply | destroy
+    required: true
+  role-arn:
+    description: IAM role to assume through GitHub OIDC
+    required: true
+  role-duration-seconds:
+    description: Session length for the assumed role
+    default: "3600"
+  state-bucket:
+    description: S3 bucket holding layer state
+    required: true
+  state-key:
+    description: This layer's state key (used to detect an empty layer on destroy)
+    required: true
+  requires:
+    description: Space-separated state keys of upstream layers that must have outputs
+    default: ""
+  on-missing-upstream:
+    description: skip | fail - what to do when an upstream layer has no outputs
+    default: fail
+  pre-plan:
+    description: Optional shell command run in the layer directory after init, before plan (apply mode only)
+    default: ""
+  aws-region:
+    description: AWS region
+    required: true
+  terraform-version:
+    description: Terraform version
+    required: true
+  checkov-version:
+    description: Checkov version for the plan scan
+    required: true
+
+outputs:
+  skipped:
+    description: "true when the layer was skipped"
+    value: ${{ steps.upstream.outputs.skipped }}
+  has-changes:
+    description: "true when the plan had changes"
+    value: ${{ steps.plan.outputs.has_changes }}
+  summary:
+    description: Plan summary line
+    value: ${{ steps.plan.outputs.summary }}
+
+runs:
+  using: composite
+  steps:
+    - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+      with:
+        terraform_version: ${{ inputs.terraform-version }}
+        terraform_wrapper: false
+
+    - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+      with:
+        role-to-assume: ${{ inputs.role-arn }}
+        role-session-name: gha-${{ inputs.mode }}-${{ github.run_id }}
+        role-duration-seconds: ${{ inputs.role-duration-seconds }}
+        aws-region: ${{ inputs.aws-region }}
+
+    - name: Check upstream layers
+      id: upstream
+      shell: bash
+      env:
+        MODE: ${{ inputs.mode }}
+        BUCKET: ${{ inputs.state-bucket }}
+        STATE_KEY: ${{ inputs.state-key }}
+        REQUIRES: ${{ inputs.requires }}
+        ON_MISSING: ${{ inputs.on-missing-upstream }}
+      run: |
+        state_count() { # <key> <jq expr>
+          aws s3 cp "s3://${BUCKET}/$1" - 2>/dev/null | jq "$2" 2>/dev/null || echo 0
+        }
+        skipped=false
+        if [ "$MODE" = "destroy" ]; then
+          if [ "$(state_count "$STATE_KEY" '[.resources[]? | select(.mode == "managed")] | length')" -eq 0 ]; then
+            echo "::notice title=${STATE_KEY}::Nothing to destroy"
+            skipped=true
+          fi
+        else
+          for key in $REQUIRES; do
+            if [ "$(state_count "$key" '.outputs | length')" -eq 0 ]; then
+              if [ "$ON_MISSING" = "skip" ]; then
+                echo "::notice title=${STATE_KEY}::Skipped: upstream ${key} is not deployed yet. It will be planned during deploy."
+                skipped=true
+              else
+                echo "::error::Upstream layer ${key} has no outputs"
+                exit 1
+              fi
+            fi
+          done
+        fi
+        echo "skipped=$skipped" >> "$GITHUB_OUTPUT"
+
+    - name: terraform init
+      if: steps.upstream.outputs.skipped != 'true'
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      run: terraform init -lockfile=readonly
+
+    - name: Pre-plan hook
+      if: steps.upstream.outputs.skipped != 'true' && inputs.mode == 'apply' && inputs.pre-plan != ''
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        PRE_PLAN: ${{ inputs.pre-plan }}
+      run: eval "$PRE_PLAN"
+
+    - name: terraform plan
+      id: plan
+      if: steps.upstream.outputs.skipped != 'true'
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        MODE: ${{ inputs.mode }}
+        LAYER: ${{ inputs.working-directory }}
+      run: |
+        args=(-lock-timeout=10m -detailed-exitcode -out=tfplan)
+        if [ "$MODE" = "destroy" ]; then args+=(-destroy); fi
+        set +e
+        terraform plan "${args[@]}"
+        code=$?
+        set -e
+        if [ "$code" -eq 1 ]; then exit 1; fi
+        if [ "$code" -eq 2 ]; then echo "has_changes=true" >> "$GITHUB_OUTPUT"; else echo "has_changes=false" >> "$GITHUB_OUTPUT"; fi
+        terraform show -no-color tfplan > plan.txt
+        summary=$(grep -E '^(Plan:|No changes\.)' plan.txt | head -1 || true)
+        summary=${summary:-"Plan produced no summary line"}
+        echo "summary=$summary" >> "$GITHUB_OUTPUT"
+        echo "**\`${LAYER}\`** (${MODE}): ${summary}" >> "$GITHUB_STEP_SUMMARY"
+
+    # Scans what will actually be created, including resources inside community modules.
+    - name: Checkov (plan)
+      if: steps.upstream.outputs.skipped != 'true' && inputs.mode != 'destroy' && steps.plan.outputs.has_changes == 'true'
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        CHECKOV_VERSION: ${{ inputs.checkov-version }}
+      run: |
+        terraform show -json tfplan > tfplan.json
+        python3 -m venv "$RUNNER_TEMP/checkov"
+        "$RUNNER_TEMP/checkov/bin/pip" install --quiet "checkov==${CHECKOV_VERSION}"
+        "$RUNNER_TEMP/checkov/bin/checkov" -f tfplan.json --framework terraform_plan \
+          --config-file "$GITHUB_WORKSPACE/.checkov.yaml" \
+          --repo-root-for-plan-enrichment "$GITHUB_WORKSPACE"
+        rm -f tfplan.json # contains unmasked sensitive values
+
+    - name: terraform apply
+      if: steps.upstream.outputs.skipped != 'true' && inputs.mode != 'plan' && steps.plan.outputs.has_changes == 'true'
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      run: terraform apply -lock-timeout=10m tfplan

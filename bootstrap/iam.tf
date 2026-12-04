@@ -1,9 +1,10 @@
 # GitHub Actions identities for this repository, via the account's existing GitHub OIDC provider.
 #
-#   plan role   - read-only. Assumable from pull requests and from pushes to the deploy branch.
-#                 Runs plans, the Checkov plan scan and post-deploy security checks.
+#   plan role   - read-only. Assumable from pull requests and from pushes/dispatches on the deploy
+#                 branch. Runs plans, plan scans and post-deploy security checks.
 #   deploy role - admin. Assumable ONLY from jobs bound to the GitHub "<environment>" environment,
-#                 which requires a reviewer's approval.
+#                 which is restricted to the deploy branch. Those jobs run only after a job in the
+#                 "<environment>-approval" environment has been approved by a reviewer.
 #
 # Fork pull requests never receive an OIDC token, so they cannot assume either role.
 
@@ -161,15 +162,12 @@ data "aws_iam_policy_document" "plan_extra" {
     resources = [local.lock_table_arn]
   }
 
-  # Plans and security reports are saved here, not as Actions artifacts or logs, which anyone
-  # can read on a public repo. The apply job runs exactly the plan that was saved.
+  # Security reports are saved here, not as Actions artifacts or logs, which anyone can read
+  # on a public repo.
   statement {
-    sid     = "SavePlansAndReports"
-    actions = ["s3:PutObject"]
-    resources = [
-      "${local.state_bucket_arn}/${var.state_key_prefix}plans/*",
-      "${local.state_bucket_arn}/${var.state_key_prefix}reports/*",
-    ]
+    sid       = "SaveReports"
+    actions   = ["s3:PutObject"]
+    resources = ["${local.state_bucket_arn}/${var.state_key_prefix}reports/*"]
   }
 }
 
