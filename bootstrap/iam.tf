@@ -104,11 +104,15 @@ data "aws_iam_policy_document" "guardrails" {
     not_resources = [local.lock_table_arn]
   }
 
+  # AWS-owned public parameters (/aws/service/..., e.g. the EKS-optimized AMI release) stay readable.
   statement {
-    sid           = "DenyOtherParameters"
-    effect        = "Deny"
-    actions       = ["ssm:GetParameter", "ssm:GetParameters", "ssm:GetParametersByPath", "ssm:GetParameterHistory"]
-    not_resources = [local.ssm_prefix_arn]
+    sid     = "DenyOtherParameters"
+    effect  = "Deny"
+    actions = ["ssm:GetParameter", "ssm:GetParameters", "ssm:GetParametersByPath", "ssm:GetParameterHistory"]
+    not_resources = [
+      local.ssm_prefix_arn,
+      "arn:${local.partition}:ssm:${var.region}::parameter/aws/service/*",
+    ]
   }
 
   statement {
