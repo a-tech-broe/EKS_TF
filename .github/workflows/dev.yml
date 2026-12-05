@@ -507,7 +507,11 @@ jobs:
   destroy-detect:
     name: Detect what is deployed
     needs: approve
-    if: github.event_name == 'workflow_dispatch' && inputs.action == 'destroy'
+    # Explicit result checks: validate and iac-scan are skipped on destroy, and the implicit
+    # success() check would otherwise skip every job downstream of them.
+    if: >-
+      !cancelled() && needs.approve.result == 'success' &&
+      github.event_name == 'workflow_dispatch' && inputs.action == 'destroy'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -533,7 +537,9 @@ jobs:
   destroy-platform:
     name: Destroy platform
     needs: destroy-detect
-    if: needs.destroy-detect.outputs.runner_ready == 'true'
+    if: >-
+      !cancelled() && needs.destroy-detect.result == 'success' &&
+      needs.destroy-detect.outputs.runner_ready == 'true'
     runs-on: codebuild-eks-tf-dev-runner-${{ github.run_id }}-${{ github.run_attempt }}
     environment: dev
     permissions:
@@ -629,6 +635,8 @@ jobs:
   destroy-network:
     name: Destroy network
     needs: [destroy-runner, destroy-cluster]
+    if: >-
+      !cancelled() && needs.destroy-runner.result == 'success' && needs.destroy-cluster.result == 'success'
     runs-on: ubuntu-latest
     environment: dev
     permissions:
