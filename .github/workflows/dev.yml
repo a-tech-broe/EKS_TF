@@ -1,0 +1,658 @@
+# Pipeline for the dev environment.
+#
+# Layers, applied in order (destroyed in reverse):
+#   network  -> VPC, logs KMS key, runner security group         (GitHub-hosted runner)
+#   cluster  -> EKS, node groups, managed add-ons, access entries   (GitHub-hosted runner)
+#   runner   -> CodeBuild GitHub Actions runner inside the VPC      (GitHub-hosted runner)
+#   platform -> Helm releases + StorageClass via the private API    (in-VPC CodeBuild runner)
+# The network/cluster/runner layers only call AWS APIs; only platform needs the Kubernetes API.
+# So a deploy can rebuild everything from nothing: the in-VPC runner it needs is created earlier
+# in the same run.
+#
+# Triggers:
+#   pull_request -> dev   validate, scans, plan every layer, plans posted on the PR
+#   push to dev           validate, scans, one approval, deploy all layers, post-deploy tests
+#   workflow_dispatch     action=deploy  : same as a push (use it to rebuild after a destroy)
+#                         action=destroy : one approval, destroy all layers (confirm: destroy-dev)
+#                         action=verify  : post-deploy tests only
+#
+# bootstrap/ (OIDC roles, GitHub connection, SSM settings) is applied by hand once and is never
+# touched by this pipeline, so CI cannot change its own permissions.
+
+name: dev
+
+on:
+  pull_request:
+    branches: [dev]
+    paths:
+      - "envs/dev/**"
+      - "modules/**"
+      - "bootstrap/**"
+      - "ci/**"
+      - ".github/**"
+      - ".checkov.yaml"
+      - ".trivyignore.yaml"
+      - ".tflint.hcl"
+  push:
+    branches: [dev]
+    paths:
+      - "envs/dev/**"
+      - "modules/**"
+      - "ci/scripts/**"
+      - ".github/**"
+      - ".checkov.yaml"
+      - ".trivyignore.yaml"
+  workflow_dispatch:
+    inputs:
+      action:
+        description: What to do
+        type: choice
+        options: [deploy, destroy, verify]
+        default: deploy
+      confirm:
+        description: Type destroy-dev to confirm a destroy
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+# Deploys and destroys never overlap; a newer PR push cancels the older PR run.
+concurrency:
+  group: dev-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || 'infra' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  TF_VERSION: "1.14.3"
+  TFLINT_VERSION: "v0.66.0"
+  CHECKOV_VERSION: "3.4.14"
+  TRIVY_VERSION: "v0.77.0"
+  PROWLER_VERSION: "5.54.0"
+  KUBECTL_VERSION: "v1.37.3"
+  TF_IN_AUTOMATION: "true"
+  TF_INPUT: "false"
+  AWS_REGION: us-east-1
+  CLUSTER_NAME: eks-tf-dev
+  RUNNER_PROJECT: eks-tf-dev-runner
+  STATE_BUCKET: skybroe-tfstate-694992586025
+  PLAN_ROLE_ARN: arn:aws:iam::694992586025:role/eks-tf-dev-github-plan
+  DEPLOY_ROLE_ARN: arn:aws:iam::694992586025:role/eks-tf-dev-github-deploy
+
+jobs:
+  # ===========================================================================
+  # Static checks (no AWS access)
+  # ===========================================================================
+  validate:
+    name: Format, validate, lint
+    if: github.event_name != 'workflow_dispatch' || inputs.action == 'deploy'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+
+      - name: terraform fmt
+        run: terraform fmt -check -recursive -diff
+
+      - name: terraform validate
+        run: |
+          for dir in bootstrap envs/dev/network envs/dev/cluster envs/dev/runner envs/dev/platform; do
+            echo "::group::$dir"
+            terraform -chdir="$dir" init -backend=false -lockfile=readonly
+            terraform -chdir="$dir" validate
+            echo "::endgroup::"
+          done
+
+      - uses: terraform-linters/setup-tflint@6ffdbaa3be476b3431f7275c26966ef32ff60337 # v6.3.2
+        with:
+          tflint_version: ${{ env.TFLINT_VERSION }}
+
+      - name: tflint
+        env:
+          GITHUB_TOKEN: ${{ github.token }} # avoids GitHub API rate limits when fetching plugins
+        run: |
+          tflint --init --config "$GITHUB_WORKSPACE/.tflint.hcl"
+          tflint --recursive --config "$GITHUB_WORKSPACE/.tflint.hcl" --format compact
+
+      - name: shellcheck
+        run: shellcheck ci/scripts/*.sh
+
+  iac-scan:
+    name: IaC and secret scan
+    if: github.event_name != 'workflow_dispatch' || inputs.action == 'deploy'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write # upload SARIF to the Security tab
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0 # full history for the secret scan
+
+      - name: Secret scan (TruffleHog)
+        uses: trufflesecurity/trufflehog@4ef51f69ca6347aaa76a5e64a87eac9c0c909f71 # v3.100.1
+        with:
+          extra_args: --results=verified,unknown
+
+      # Installed from PyPI so the static scan and the plan scan use the same pinned version.
+      - name: Checkov (first-party Terraform)
+        run: |
+          python3 -m venv "$RUNNER_TEMP/checkov"
+          "$RUNNER_TEMP/checkov/bin/pip" install --quiet "checkov==${CHECKOV_VERSION}"
+          "$RUNNER_TEMP/checkov/bin/checkov" -d . --framework terraform --config-file .checkov.yaml \
+            --output cli --output sarif --output-file-path console,checkov.sarif
+
+      - name: Trivy (misconfiguration, HIGH/CRITICAL)
+        if: success() || failure()
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          version: ${{ env.TRIVY_VERSION }}
+          scan-type: config
+          scan-ref: .
+          trivyignores: .trivyignore.yaml
+          severity: HIGH,CRITICAL
+          exit-code: "1"
+          skip-dirs: "**/.terraform"
+          format: sarif
+          output: trivy.sarif
+
+      - name: Print Trivy findings
+        if: failure() && hashFiles('trivy.sarif') != ''
+        run: |
+          jq -r '.runs[].results[]? | "\(.ruleId)  \(.locations[0].physicalLocation.artifactLocation.uri):\(.locations[0].physicalLocation.region.startLine)  \(.message.text | split("\n")[0])"' trivy.sarif
+
+      # Fork PRs get a read-only token, so uploads are skipped there.
+      - name: Upload Checkov SARIF
+        if: (success() || failure()) && hashFiles('checkov.sarif') != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          sarif_file: checkov.sarif
+          category: checkov
+
+      - name: Upload Trivy SARIF
+        if: (success() || failure()) && hashFiles('trivy.sarif') != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          sarif_file: trivy.sarif
+          category: trivy
+
+  # ===========================================================================
+  # Pull requests: plan every layer (read-only role)
+  # Fork PRs get no OIDC token and never run on the in-VPC runner.
+  # ===========================================================================
+  pr-plan:
+    name: Plan ${{ matrix.layer }}
+    needs: [validate, iac-scan]
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+      pull-requests: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - layer: network
+            requires: ""
+          - layer: cluster
+            requires: eks/bootstrap.tfstate eks/dev/network.tfstate
+          - layer: runner
+            requires: eks/bootstrap.tfstate eks/dev/network.tfstate
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - id: tf
+        uses: ./.github/actions/terraform
+        with:
+          working-directory: envs/dev/${{ matrix.layer }}
+          mode: plan
+          role-arn: ${{ env.PLAN_ROLE_ARN }}
+          state-bucket: ${{ env.STATE_BUCKET }}
+          state-key: eks/dev/${{ matrix.layer }}.tfstate
+          requires: ${{ matrix.requires }}
+          on-missing-upstream: skip
+          aws-region: ${{ env.AWS_REGION }}
+          terraform-version: ${{ env.TF_VERSION }}
+          checkov-version: ${{ env.CHECKOV_VERSION }}
+
+      - name: Comment plan
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          LAYER: ${{ matrix.layer }}
+          SUMMARY: ${{ steps.tf.outputs.summary }}
+          SKIPPED: ${{ steps.tf.outputs.skipped }}
+        with:
+          script: |
+            const comment = require('./ci/scripts/plan-comment.js');
+            await comment({ github, context }, {
+              layer: process.env.LAYER, dir: `envs/dev/${process.env.LAYER}`,
+              summary: process.env.SUMMARY, skipped: process.env.SKIPPED,
+            });
+
+  pr-detect:
+    name: Detect in-VPC runner
+    needs: [validate, iac-scan]
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      runner_ready: ${{ steps.detect.outputs.runner_ready }}
+    steps:
+      - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ env.PLAN_ROLE_ARN }}
+          role-session-name: gha-detect-${{ github.run_id }}
+          aws-region: ${{ env.AWS_REGION }}
+      - id: detect
+        run: |
+          projects=$(aws codebuild batch-get-projects --names "$RUNNER_PROJECT" --query 'length(projects)' --output text)
+          cluster=$(aws eks describe-cluster --name "$CLUSTER_NAME" --query cluster.status --output text 2>/dev/null || echo MISSING)
+          if [ "$projects" = "1" ] && [ "$cluster" = "ACTIVE" ]; then ready=true; else ready=false; fi
+          echo "runner_ready=$ready" >> "$GITHUB_OUTPUT"
+          [ "$ready" = true ] || echo "::notice::Runner or cluster not deployed; the platform layer is planned during deploy."
+
+  pr-plan-platform:
+    name: Plan platform
+    needs: [pr-detect]
+    if: needs.pr-detect.outputs.runner_ready == 'true'
+    runs-on: codebuild-eks-tf-dev-runner-${{ github.run_id }}-${{ github.run_attempt }}
+    permissions:
+      contents: read
+      id-token: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - id: tf
+        uses: ./.github/actions/terraform
+        with:
+          working-directory: envs/dev/platform
+          mode: plan
+          role-arn: ${{ env.PLAN_ROLE_ARN }}
+          state-bucket: ${{ env.STATE_BUCKET }}
+          state-key: eks/dev/platform.tfstate
+          requires: eks/dev/network.tfstate eks/dev/cluster.tfstate
+          on-missing-upstream: skip
+          aws-region: ${{ env.AWS_REGION }}
+          terraform-version: ${{ env.TF_VERSION }}
+          checkov-version: ${{ env.CHECKOV_VERSION }}
+
+      - name: Comment plan
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          SUMMARY: ${{ steps.tf.outputs.summary }}
+          SKIPPED: ${{ steps.tf.outputs.skipped }}
+        with:
+          script: |
+            const comment = require('./ci/scripts/plan-comment.js');
+            await comment({ github, context }, {
+              layer: 'platform', dir: 'envs/dev/platform',
+              summary: process.env.SUMMARY, skipped: process.env.SKIPPED,
+            });
+
+  # ===========================================================================
+  # Approval: the single human gate for a deploy or destroy.
+  # "dev-approval" has required reviewers. The jobs after it use the "dev" environment
+  # (restricted to the dev branch), which the deploy role's trust policy requires.
+  # ===========================================================================
+  approve:
+    name: Approve ${{ github.event_name == 'workflow_dispatch' && inputs.action || 'deploy' }}
+    needs: [validate, iac-scan]
+    if: >-
+      !cancelled() && github.ref == 'refs/heads/dev' && (
+        ((github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.action == 'deploy'))
+          && needs.validate.result == 'success' && needs.iac-scan.result == 'success')
+        || (github.event_name == 'workflow_dispatch' && inputs.action == 'destroy' && inputs.confirm == 'destroy-dev')
+      )
+    runs-on: ubuntu-latest
+    environment: dev-approval
+    steps:
+      - run: echo "Approved ${{ github.event_name == 'workflow_dispatch' && inputs.action || 'deploy' }} of dev at ${GITHUB_SHA}"
+
+  # ===========================================================================
+  # Deploy (network -> cluster + runner in parallel -> platform -> verify)
+  # Each layer: plan -> Checkov scan of the plan -> apply (only if there are changes).
+  # ===========================================================================
+  deploy-network:
+    name: Deploy network
+    needs: approve
+    if: github.event_name == 'push' || inputs.action == 'deploy'
+    runs-on: ubuntu-latest
+    environment: dev
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/terraform
+        with:
+          working-directory: envs/dev/network
+          mode: apply
+          role-arn: ${{ env.DEPLOY_ROLE_ARN }}
+          state-bucket: ${{ env.STATE_BUCKET }}
+          state-key: eks/dev/network.tfstate
+          aws-region: ${{ env.AWS_REGION }}
+          terraform-version: ${{ env.TF_VERSION }}
+          checkov-version: ${{ env.CHECKOV_VERSION }}
+
+  deploy-cluster:
+    name: Deploy cluster
+    needs: deploy-network
+    runs-on: ubuntu-latest
+    environment: dev
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/terraform
+        with:
+          working-directory: envs/dev/cluster
+          mode: apply
+          role-arn: ${{ env.DEPLOY_ROLE_ARN }}
+          role-duration-seconds: "7200" # cluster creation takes ~15-20 minutes; node groups more
+          state-bucket: ${{ env.STATE_BUCKET }}
+          state-key: eks/dev/cluster.tfstate
+          requires: eks/bootstrap.tfstate eks/dev/network.tfstate
+          pre-plan: bash "$GITHUB_WORKSPACE/ci/scripts/eks-log-group.sh" adopt
+          aws-region: ${{ env.AWS_REGION }}
+          terraform-version: ${{ env.TF_VERSION }}
+          checkov-version: ${{ env.CHECKOV_VERSION }}
+
+  deploy-runner:
+    name: Deploy CI runner
+    needs: deploy-network
+    runs-on: ubuntu-latest
+    environment: dev
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/terraform
+        with:
+          working-directory: envs/dev/runner
+          mode: apply
+          role-arn: ${{ env.DEPLOY_ROLE_ARN }}
+          state-bucket: ${{ env.STATE_BUCKET }}
+          state-key: eks/dev/runner.tfstate
+          requires: eks/bootstrap.tfstate eks/dev/network.tfstate
+          aws-region: ${{ env.AWS_REGION }}
+          terraform-version: ${{ env.TF_VERSION }}
+          checkov-version: ${{ env.CHECKOV_VERSION }}
+
+  deploy-platform:
+    name: Deploy platform
+    needs: [deploy-cluster, deploy-runner]
+    runs-on: codebuild-eks-tf-dev-runner-${{ github.run_id }}-${{ github.run_attempt }}
+    environment: dev
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/terraform
+        with:
+          working-directory: envs/dev/platform
+          mode: apply
+          role-arn: ${{ env.DEPLOY_ROLE_ARN }}
+          state-bucket: ${{ env.STATE_BUCKET }}
+          state-key: eks/dev/platform.tfstate
+          requires: eks/dev/network.tfstate eks/dev/cluster.tfstate
+          aws-region: ${{ env.AWS_REGION }}
+          terraform-version: ${{ env.TF_VERSION }}
+          checkov-version: ${{ env.CHECKOV_VERSION }}
+
+  # ===========================================================================
+  # Post-deploy tests (read-only role with cluster view access)
+  # Smoke tests and posture assertions fail the run. Scanner findings are reported as counts;
+  # full reports go to the private state bucket, because Actions logs are public on a public repo.
+  # ===========================================================================
+  verify:
+    name: Post-deploy smoke and security tests
+    needs: deploy-platform
+    if: >-
+      !cancelled() && github.ref == 'refs/heads/dev' && (
+        needs.deploy-platform.result == 'success'
+        || (github.event_name == 'workflow_dispatch' && inputs.action == 'verify')
+      )
+    runs-on: codebuild-eks-tf-dev-runner-${{ github.run_id }}-${{ github.run_attempt }}
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      REPORT_PREFIX: eks/reports/dev/${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ env.PLAN_ROLE_ARN }}
+          role-session-name: gha-verify-${{ github.run_id }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - uses: azure/setup-kubectl@bda439f5f36b99b262ebdcd3613869bddb064c8e # v5.2.0
+        with:
+          version: ${{ env.KUBECTL_VERSION }}
+
+      - name: Configure kubectl
+        run: aws eks update-kubeconfig --name "$CLUSTER_NAME" --region "$AWS_REGION"
+
+      - name: Smoke tests
+        run: bash ci/scripts/smoke-test.sh
+
+      - name: Security posture assertions
+        run: bash ci/scripts/posture-test.sh
+
+      - uses: aquasecurity/setup-trivy@81e514348e19b6112ce2a7e3ecbafe19c1e1f567 # v0.3.1
+        with:
+          version: ${{ env.TRIVY_VERSION }}
+
+      - name: Trivy cluster scan (report only)
+        run: |
+          mkdir -p reports
+          trivy k8s --scanners misconfig,rbac --disable-node-collector --skip-images \
+            --severity HIGH,CRITICAL --format json --output reports/trivy-k8s.json --timeout 15m
+          jq -r '[.Resources[]?.Results[]?.Misconfigurations[]?] | group_by(.Severity) | map("\(.[0].Severity): \(length)") | .[]' \
+            reports/trivy-k8s.json > reports/trivy-counts.txt || true
+          { echo "### Trivy cluster scan (HIGH/CRITICAL misconfigurations)"; echo '```'; cat reports/trivy-counts.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Prowler EKS checks (report only)
+        run: |
+          python3 -m venv "$RUNNER_TEMP/prowler"
+          "$RUNNER_TEMP/prowler/bin/pip" install --quiet "prowler==${PROWLER_VERSION}"
+          cluster_arn=$(aws eks describe-cluster --name "$CLUSTER_NAME" --query cluster.arn --output text)
+          "$RUNNER_TEMP/prowler/bin/prowler" aws --service eks --region "$AWS_REGION" --resource-arn "$cluster_arn" \
+            --output-formats json-ocsf --output-directory reports/prowler --output-filename prowler \
+            --ignore-exit-code-3 --no-banner
+          jq -r '[.[] | select(.status_code == "FAIL")] | group_by(.severity) | map("\(.[0].severity): \(length)") | .[]' \
+            reports/prowler/prowler.ocsf.json > reports/prowler-counts.txt || true
+          { echo "### Prowler EKS checks (failed findings by severity)"; echo '```'; cat reports/prowler-counts.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload full reports to the private state bucket
+        if: always()
+        run: |
+          if [ -d reports ]; then
+            aws s3 cp reports "s3://${STATE_BUCKET}/${REPORT_PREFIX}/" --recursive --only-show-errors
+            echo "Full reports: s3://${STATE_BUCKET}/${REPORT_PREFIX}/" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  # ===========================================================================
+  # Destroy (platform -> cluster + runner in parallel -> network)
+  # ===========================================================================
+  destroy-detect:
+    name: Detect what is deployed
+    needs: approve
+    # Explicit result checks: validate and iac-scan are skipped on destroy, and the implicit
+    # success() check would otherwise skip every job downstream of them.
+    if: >-
+      !cancelled() && needs.approve.result == 'success' &&
+      github.event_name == 'workflow_dispatch' && inputs.action == 'destroy'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      runner_ready: ${{ steps.detect.outputs.runner_ready }}
+    steps:
+      - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ env.PLAN_ROLE_ARN }}
+          role-session-name: gha-detect-${{ github.run_id }}
+          aws-region: ${{ env.AWS_REGION }}
+      - id: detect
+        run: |
+          projects=$(aws codebuild batch-get-projects --names "$RUNNER_PROJECT" --query 'length(projects)' --output text)
+          cluster=$(aws eks describe-cluster --name "$CLUSTER_NAME" --query cluster.status --output text 2>/dev/null || echo MISSING)
+          if [ "$projects" = "1" ] && [ "$cluster" = "ACTIVE" ]; then ready=true; else ready=false; fi
+          echo "runner_ready=$ready" >> "$GITHUB_OUTPUT"
+          if [ "$ready" != true ]; then
+            echo "::warning::In-VPC runner or cluster missing: the platform layer cannot be destroyed through the private API and is skipped. Its in-cluster resources go with the cluster."
+          fi
+
+  destroy-platform:
+    name: Destroy platform
+    needs: destroy-detect
+    if: >-
+      !cancelled() && needs.destroy-detect.result == 'success' &&
+      needs.destroy-detect.outputs.runner_ready == 'true'
+    runs-on: codebuild-eks-tf-dev-runner-${{ github.run_id }}-${{ github.run_attempt }}
+    environment: dev
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ env.DEPLOY_ROLE_ARN }}
+          role-session-name: gha-destroy-${{ github.run_id }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - uses: azure/setup-kubectl@bda439f5f36b99b262ebdcd3613869bddb064c8e # v5.2.0
+        with:
+          version: ${{ env.KUBECTL_VERSION }}
+
+      - name: Remove Kubernetes-managed load balancers
+        run: |
+          aws eks update-kubeconfig --name "$CLUSTER_NAME" --region "$AWS_REGION"
+          bash ci/scripts/delete-k8s-load-balancers.sh
+
+      - uses: ./.github/actions/terraform
+        with:
+          working-directory: envs/dev/platform
+          mode: destroy
+          role-arn: ${{ env.DEPLOY_ROLE_ARN }}
+          state-bucket: ${{ env.STATE_BUCKET }}
+          state-key: eks/dev/platform.tfstate
+          aws-region: ${{ env.AWS_REGION }}
+          terraform-version: ${{ env.TF_VERSION }}
+          checkov-version: ${{ env.CHECKOV_VERSION }}
+
+  destroy-runner:
+    name: Destroy CI runner
+    needs: [destroy-detect, destroy-platform]
+    if: >-
+      !cancelled() && needs.destroy-detect.result == 'success' &&
+      (needs.destroy-platform.result == 'success' || needs.destroy-platform.result == 'skipped')
+    runs-on: ubuntu-latest
+    environment: dev
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/terraform
+        with:
+          working-directory: envs/dev/runner
+          mode: destroy
+          role-arn: ${{ env.DEPLOY_ROLE_ARN }}
+          state-bucket: ${{ env.STATE_BUCKET }}
+          state-key: eks/dev/runner.tfstate
+          aws-region: ${{ env.AWS_REGION }}
+          terraform-version: ${{ env.TF_VERSION }}
+          checkov-version: ${{ env.CHECKOV_VERSION }}
+
+  destroy-cluster:
+    name: Destroy cluster
+    needs: [destroy-detect, destroy-platform]
+    if: >-
+      !cancelled() && needs.destroy-detect.result == 'success' &&
+      (needs.destroy-platform.result == 'success' || needs.destroy-platform.result == 'skipped')
+    runs-on: ubuntu-latest
+    environment: dev
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/terraform
+        with:
+          working-directory: envs/dev/cluster
+          mode: destroy
+          role-arn: ${{ env.DEPLOY_ROLE_ARN }}
+          role-duration-seconds: "7200"
+          state-bucket: ${{ env.STATE_BUCKET }}
+          state-key: eks/dev/cluster.tfstate
+          aws-region: ${{ env.AWS_REGION }}
+          terraform-version: ${{ env.TF_VERSION }}
+          checkov-version: ${{ env.CHECKOV_VERSION }}
+      - name: Remove log group recreated by EKS during deletion
+        run: bash ci/scripts/eks-log-group.sh delete
+
+  destroy-network:
+    name: Destroy network
+    needs: [destroy-runner, destroy-cluster]
+    if: >-
+      !cancelled() && needs.destroy-runner.result == 'success' && needs.destroy-cluster.result == 'success'
+    runs-on: ubuntu-latest
+    environment: dev
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/terraform
+        with:
+          working-directory: envs/dev/network
+          mode: destroy
+          role-arn: ${{ env.DEPLOY_ROLE_ARN }}
+          state-bucket: ${{ env.STATE_BUCKET }}
+          state-key: eks/dev/network.tfstate
+          aws-region: ${{ env.AWS_REGION }}
+          terraform-version: ${{ env.TF_VERSION }}
+          checkov-version: ${{ env.CHECKOV_VERSION }}
