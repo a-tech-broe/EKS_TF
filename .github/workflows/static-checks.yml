@@ -1,0 +1,116 @@
+# Static checks shared by the dev pipeline and the PR check on main.
+# No AWS access. Callers must grant contents: read and security-events: write.
+
+name: static-checks
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+env:
+  # Keep TF_VERSION and CHECKOV_VERSION in step with .github/workflows/dev.yml (used for plan/apply).
+  TF_VERSION: "1.14.3"
+  TFLINT_VERSION: "v0.66.0"
+  CHECKOV_VERSION: "3.4.14"
+  TRIVY_VERSION: "v0.77.0"
+
+jobs:
+  validate:
+    name: Format, validate, lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+
+      - name: terraform fmt
+        run: terraform fmt -check -recursive -diff
+
+      - name: terraform validate
+        run: |
+          for dir in bootstrap envs/dev/network envs/dev/cluster envs/dev/runner envs/dev/platform; do
+            echo "::group::$dir"
+            terraform -chdir="$dir" init -backend=false -lockfile=readonly
+            terraform -chdir="$dir" validate
+            echo "::endgroup::"
+          done
+
+      - uses: terraform-linters/setup-tflint@6ffdbaa3be476b3431f7275c26966ef32ff60337 # v6.3.2
+        with:
+          tflint_version: ${{ env.TFLINT_VERSION }}
+
+      - name: tflint
+        env:
+          GITHUB_TOKEN: ${{ github.token }} # avoids GitHub API rate limits when fetching plugins
+        run: |
+          tflint --init --config "$GITHUB_WORKSPACE/.tflint.hcl"
+          tflint --recursive --config "$GITHUB_WORKSPACE/.tflint.hcl" --format compact
+
+      - name: shellcheck
+        run: shellcheck ci/scripts/*.sh
+
+  iac-scan:
+    name: IaC and secret scan
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write # upload SARIF to the Security tab
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0 # full history for the secret scan
+
+      - name: Secret scan (TruffleHog)
+        uses: trufflesecurity/trufflehog@4ef51f69ca6347aaa76a5e64a87eac9c0c909f71 # v3.100.1
+        with:
+          extra_args: --results=verified,unknown
+
+      # Installed from PyPI so the static scan and the plan scan use the same pinned version.
+      - name: Checkov (first-party Terraform)
+        run: |
+          python3 -m venv "$RUNNER_TEMP/checkov"
+          "$RUNNER_TEMP/checkov/bin/pip" install --quiet "checkov==${CHECKOV_VERSION}"
+          "$RUNNER_TEMP/checkov/bin/checkov" -d . --framework terraform --config-file .checkov.yaml \
+            --output cli --output sarif --output-file-path console,checkov.sarif
+
+      - name: Trivy (misconfiguration, HIGH/CRITICAL)
+        if: success() || failure()
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          version: ${{ env.TRIVY_VERSION }}
+          scan-type: config
+          scan-ref: .
+          trivyignores: .trivyignore.yaml
+          severity: HIGH,CRITICAL
+          exit-code: "1"
+          skip-dirs: "**/.terraform"
+          format: sarif
+          output: trivy.sarif
+
+      - name: Print Trivy findings
+        if: failure() && hashFiles('trivy.sarif') != ''
+        run: |
+          jq -r '.runs[].results[]? | "\(.ruleId)  \(.locations[0].physicalLocation.artifactLocation.uri):\(.locations[0].physicalLocation.region.startLine)  \(.message.text | split("\n")[0])"' trivy.sarif
+
+      # Fork PRs get a read-only token, so uploads are skipped there.
+      - name: Upload Checkov SARIF
+        if: (success() || failure()) && hashFiles('checkov.sarif') != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          sarif_file: checkov.sarif
+          category: checkov
+
+      - name: Upload Trivy SARIF
+        if: (success() || failure()) && hashFiles('trivy.sarif') != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          sarif_file: trivy.sarif
+          category: trivy
