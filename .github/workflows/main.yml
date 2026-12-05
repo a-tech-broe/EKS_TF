@@ -1,0 +1,24 @@
+# Required status checks for pull requests into main (see branch protection on main).
+# Runs on every PR, with no path filter, so a required check is never left waiting.
+# Nothing here deploys or touches AWS; deploys only run from the dev branch (dev.yml).
+
+name: main
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: main-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  static:
+    name: Static checks
+    uses: ./.github/workflows/static-checks.yml
+    permissions:
+      contents: read
+      security-events: write # upload SARIF to the Security tab

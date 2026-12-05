@@ -18,6 +18,8 @@ modules/                   vpc, eks, platform-addons, kms-logs, github-runner
 ci/scripts/                Smoke tests, security posture checks, teardown helpers, PR plan comment
 .github/
   workflows/dev.yml        The pipeline
+  workflows/main.yml       Required checks for pull requests into main
+  workflows/static-checks.yml  Lint and security scans shared by both
   actions/terraform/       Plan -> Checkov plan scan -> apply/destroy for one layer
 ```
 
@@ -53,6 +55,9 @@ destroy  (Run workflow: destroy, confirm "destroy-dev")
 
 pull request -> dev
   validate + lint, IaC/secret scan, then a plan of every layer posted as PR comments
+
+pull request -> main
+  validate + lint, IaC/secret scan (required to merge; deploys nothing)
 ```
 
 **Why one trigger can rebuild everything:** `network`, `cluster` and `runner` only call AWS APIs, so they run on GitHub-hosted runners. Only `platform` needs the Kubernetes API, and by the time it runs, the in-VPC runner it uses has already been created earlier in the same run. Everything a rebuild depends on lives in `bootstrap/` and is never destroyed: the OIDC roles, the one-time-authorized GitHub connection, and the SSM settings. It costs nothing to keep.
@@ -108,6 +113,7 @@ Full scanner reports go to `s3://skybroe-tfstate-694992586025/eks/reports/dev/<r
 ## Day-to-day
 
 - **Change infrastructure:** open a PR into `dev`, read the per-layer plan comments, merge, then approve.
+- **Promote to `main`:** open a PR from `dev` into `main`. `main` is protected: changes go through a PR, *Static checks / Format, validate, lint* and *Static checks / IaC and secret scan* must pass, review threads must be resolved, and force pushes and deletion are blocked. This applies to admins too. Merge with a merge commit, not a squash, so `dev` stays an ancestor of `main`.
 - **Tear down:** **Actions → dev → Run workflow → destroy**, type `destroy-dev`, approve.
 - **Bring it all back:** **Actions → dev → Run workflow → deploy**, approve. It takes about 30–40 minutes.
 - **Re-run the post-deploy tests:** **Run workflow → verify**. The environment must be deployed.
