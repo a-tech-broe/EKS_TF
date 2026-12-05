@@ -17,7 +17,9 @@ exists=$(aws logs describe-log-groups --region "$AWS_REGION" --log-group-name-pr
 
 case "${1:-}" in
   adopt)
-    if [ "$exists" -eq 1 ] && ! terraform state list 2>/dev/null | grep -qxF "$address"; then
+    # Capture first: piping into grep -q under pipefail fails on a match (SIGPIPE to terraform).
+    managed=$(terraform state list 2>/dev/null || true)
+    if [ "$exists" -eq 1 ] && ! grep -qxF "$address" <<<"$managed"; then
       echo "Adopting orphaned log group ${log_group}"
       terraform import -lock-timeout=10m "$address" "$log_group"
     else
